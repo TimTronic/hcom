@@ -1,5 +1,6 @@
 //! PTY message delivery loop — injects messages via TCP, verifies via cursor advance.
 
+pub(crate) mod agy_api;
 #[path = "delivery/antigravity.rs"]
 mod antigravity;
 pub(crate) mod grok;
@@ -572,6 +573,50 @@ pub(crate) fn gate_block_detail(reason: &str) -> &'static str {
         "approval" => "waiting for user approval",
         "nav_overlay" => "waiting for subagent nav / session switcher to close",
         _ => "blocked",
+    }
+}
+
+/// Outcome of trying to wake an Antigravity agent through its API.
+#[derive(Debug, PartialEq, Eq)]
+enum AgyWake {
+    /// The wake was posted; verify through the cursor like a typed wake.
+    Sent,
+    /// The conversation is mid-turn. Its next `PreInvocation` hook delivers
+    /// the batch, so there is nothing to type or post.
+    Busy,
+    /// No usable API (server not logged yet, no conversation bound, call
+    /// failed): fall back to the screen path.
+    Unavailable(String),
+}
+
+/// Longest wake preview posted through the agy API. No input box to fit, but
+/// the wake should stay a one-line header; the hook carries the body.
+const AGY_WAKE_MAX_LEN: usize = 300;
+
+/// How often a busy Antigravity conversation is re-checked while mail waits.
+/// Its own PreInvocation hook delivers mid-turn; this only catches the turn end.
+const AGY_BUSY_POLL: Duration = Duration::from_secs(1);
+
+fn try_agy_api_wake(db: &HcomDb, api: &agy_api::Launch, name: &str) -> AgyWake {
+    if !api.ready() {
+        return AgyWake::Unavailable("language server address not logged yet".into());
+    }
+    let conversation = match db.get_instance_full(name) {
+        Ok(Some(row)) => row.session_id.filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    let Some(conversation) = conversation else {
+        return AgyWake::Unavailable("no conversation bound yet".into());
+    };
+    match api.run_state(&conversation) {
+        Ok(agy_api::RunState::Idle) => {}
+        Ok(_) => return AgyWake::Busy,
+        Err(e) => return AgyWake::Unavailable(format!("GetConversation: {e:#}")),
+    }
+    let text = build_wake_inject_text(db, name, AGY_WAKE_MAX_LEN);
+    match api.send_agent_message(&conversation, &text) {
+        Ok(()) => AgyWake::Sent,
+        Err(e) => AgyWake::Unavailable(format!("SendAgentMessage: {e:#}")),
     }
 }
 
@@ -1560,7 +1605,12 @@ impl LivenessThrottle {
         force: bool,
     ) {
         let ports = (notify_port, inject_port);
-        if force || self.last_ports != Some(ports) {
+        // A soft stop or instance recreation deletes the rows without changing
+        // the ports, and `refresh_pty_endpoints` writes nothing while the
+        // instance row is missing. Re-check the row itself (a read, so no WAL
+        // churn) so either case re-registers instead of losing instant wakes.
+        let registered = db.get_notify_endpoint_port(current_name, "pty") == Some(notify_port);
+        if force || self.last_ports != Some(ports) || !registered {
             if let Err(e) = db.refresh_pty_endpoints(current_name, notify_port, inject_port) {
                 log_warn(
                     "native",
@@ -1901,6 +1951,10 @@ pub fn run_delivery_loop(
         let mut block_since: Option<Instant> = None;
         let mut last_block_context: String = String::new();
         let mut endpoints_name = String::new();
+        // Set when this process launched agy (see agy_api): wake through its API.
+        let agy_api = (config.tool == "antigravity")
+            .then(agy_api::launch)
+            .flatten();
 
         // Status tracking for terminal title updates
         let mut current_status = ST_LISTENING.to_string();
@@ -2048,6 +2102,60 @@ pub fn run_delivery_loop(
                         delivery_state = State::Idle;
                         attempt = 0;
                         continue;
+                    }
+
+                    // Antigravity: wake through agy's API; no screen gate applies.
+                    if let Some(api) = agy_api {
+                        cursor_before = db.get_cursor(&current_name);
+                        match try_agy_api_wake(db, api, &current_name) {
+                            AgyWake::Sent => {
+                                attempt = 0;
+                                log_info(
+                                    "native",
+                                    "delivery.agy_api_wake",
+                                    &format!("Woke {} through the agy API", current_name),
+                                );
+                                if !last_block_context.is_empty() {
+                                    let _ =
+                                        db.clear_gate_status(&current_name, &last_block_context);
+                                    last_block_context.clear();
+                                }
+                                block_since = None;
+                                phase_started_at = Instant::now();
+                                delivery_state = State::VerifyCursor;
+                                continue;
+                            }
+                            AgyWake::Busy => {
+                                // Mid-turn: the next PreInvocation hook delivers.
+                                // Poll slowly until the turn ends or mail is gone.
+                                if attempt == 0 || attempt.is_multiple_of(60) {
+                                    log_info(
+                                        "native",
+                                        "delivery.agy_api_busy",
+                                        &format!(
+                                            "{} is mid-turn; its hooks deliver (checks={})",
+                                            current_name, attempt
+                                        ),
+                                    );
+                                }
+                                attempt += 1;
+                                liveness.refresh_if_due(db, &current_name, false);
+                                notify.wait(AGY_BUSY_POLL);
+                                continue;
+                            }
+                            AgyWake::Unavailable(why) => {
+                                // Expected until the first conversation exists
+                                // (no session bound yet). Use the screen path
+                                // for this pass; the next pass tries the API again.
+                                if attempt == 0 || attempt.is_multiple_of(20) {
+                                    log_info(
+                                        "native",
+                                        "delivery.agy_api_unavailable",
+                                        &format!("{why}; using the screen path"),
+                                    );
+                                }
+                            }
+                        }
                     }
 
                     // Evaluate gate

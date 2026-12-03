@@ -214,10 +214,18 @@ pub fn run_pty(args: &[String]) -> Result<()> {
     };
     let leader_args = grok_acp.as_ref().map(|l| l.tui_args()).unwrap_or_default();
     let grok_leader = grok_acp.clone();
+    // Antigravity: wake the agent through its language-server API, not the TUI.
+    let agy_api = (target.known_tool() == Some(tool::Tool::Antigravity) && instance_name.is_some())
+        .then(|| delivery::agy_api::Launch::install(&tool_args));
+    if let Some(launch) = agy_api {
+        child_env.extend(launch.child_env());
+    }
+    let agy_args = agy_api.map(|l| l.tui_args()).unwrap_or_default();
     let full_args: Vec<&str> = extra_args
         .iter()
         .map(|s| s.as_str())
         .chain(leader_args.iter().map(String::as_str))
+        .chain(agy_args.iter().map(String::as_str))
         .chain(tool_args.iter().copied())
         .collect();
 
@@ -280,6 +288,9 @@ pub fn run_pty(args: &[String]) -> Result<()> {
     // Only once the TUI is gone: a live TUI would respawn its leader.
     if let Some(launch) = grok_leader {
         launch.stop_leader();
+    }
+    if let Some(launch) = agy_api {
+        launch.cleanup();
     }
     let exit_code = exit_code?;
 
