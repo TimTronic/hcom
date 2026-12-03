@@ -579,13 +579,16 @@ pub(crate) fn gate_block_detail(reason: &str) -> &'static str {
 /// Outcome of trying to wake an Antigravity agent through its API.
 #[derive(Debug, PartialEq, Eq)]
 enum AgyWake {
-    /// The wake was posted; verify through the cursor like a typed wake.
+    /// The wake was posted (or may have been: the server took the request but
+    /// no answer came back). Verify through the cursor like a typed wake; a
+    /// second, typed wake now could start a needless extra turn.
     Sent,
-    /// The conversation is mid-turn. Its next `PreInvocation` hook delivers
-    /// the batch, so there is nothing to type or post.
+    /// The conversation on screen is mid-turn. Its next `PreInvocation` hook
+    /// delivers the batch, so there is nothing to type or post.
     Busy,
-    /// No usable API (server not logged yet, no conversation bound, call
-    /// failed): fall back to the screen path.
+    /// No usable API: server not logged yet, no conversation on screen, a
+    /// subagent's conversation, an unknown run state, or a failed call. Fall
+    /// back to the screen path for this pass.
     Unavailable(String),
 }
 
@@ -597,26 +600,48 @@ const AGY_WAKE_MAX_LEN: usize = 300;
 /// Its own PreInvocation hook delivers mid-turn; this only catches the turn end.
 const AGY_BUSY_POLL: Duration = Duration::from_secs(1);
 
+/// API wakes in a row that no hook acknowledges before one screen-path try.
+/// A wake agy accepts but never turns into a turn (a case not yet known) must
+/// not loop silently forever; the typed wake is the proven fallback.
+const AGY_API_MAX_MISSES: u32 = 2;
+
+/// Wake the conversation the TUI shows. Not the one hcom's hooks last bound:
+/// `/resume` and `/new` switch the TUI without any hook firing, and a wake to
+/// a background conversation would be answered where nobody sees it.
 fn try_agy_api_wake(db: &HcomDb, api: &agy_api::Launch, name: &str) -> AgyWake {
-    if !api.ready() {
-        return AgyWake::Unavailable("language server address not logged yet".into());
-    }
-    let conversation = match db.get_instance_full(name) {
-        Ok(Some(row)) => row.session_id.filter(|s| !s.is_empty()),
-        _ => None,
+    use agy_api::{CallError, RunState};
+    let Some(conversation) = api.foreground() else {
+        return AgyWake::Unavailable("no conversation on screen yet".into());
     };
-    let Some(conversation) = conversation else {
-        return AgyWake::Unavailable("no conversation bound yet".into());
-    };
-    match api.run_state(&conversation) {
-        Ok(agy_api::RunState::Idle) => {}
-        Ok(_) => return AgyWake::Busy,
-        Err(e) => return AgyWake::Unavailable(format!("GetConversation: {e:#}")),
+    match api.conversation(&conversation) {
+        Ok(c) if c.parent.is_some() => {
+            return AgyWake::Unavailable(format!("{conversation} is a subagent conversation"));
+        }
+        Ok(c) if !c.has_turns => {
+            // agy takes the message but starts no turn for it; typing does.
+            return AgyWake::Unavailable(format!("{conversation} has not run a turn yet"));
+        }
+        Ok(c) => match c.run_state {
+            RunState::Idle => {}
+            RunState::Busy => return AgyWake::Busy,
+            RunState::Unknown => {
+                return AgyWake::Unavailable(format!("{conversation} has no known run state"));
+            }
+        },
+        Err(e) => return AgyWake::Unavailable(format!("GetConversation: {e}")),
     }
     let text = build_wake_inject_text(db, name, AGY_WAKE_MAX_LEN);
     match api.send_agent_message(&conversation, &text) {
         Ok(()) => AgyWake::Sent,
-        Err(e) => AgyWake::Unavailable(format!("SendAgentMessage: {e:#}")),
+        Err(CallError::Unconfirmed(e)) => {
+            log_warn(
+                "native",
+                "delivery.agy_api_unconfirmed",
+                &format!("SendAgentMessage may have been taken: {e}"),
+            );
+            AgyWake::Sent
+        }
+        Err(e) => AgyWake::Unavailable(format!("SendAgentMessage: {e}")),
     }
 }
 
@@ -1955,6 +1980,9 @@ pub fn run_delivery_loop(
         let agy_api = (config.tool == "antigravity")
             .then(agy_api::launch)
             .flatten();
+        // API wakes in a row that no hook acknowledged; see AGY_API_MAX_MISSES.
+        let mut agy_api_misses: u32 = 0;
+        let mut woke_via_api = false;
 
         // Status tracking for terminal title updates
         let mut current_status = ST_LISTENING.to_string();
@@ -2099,17 +2127,35 @@ pub fn run_delivery_loop(
                             "delivery.no_pending",
                             &format!("No pending messages for {}", current_name),
                         );
+                        // Hooks delivered while we waited (mid-turn): drop the
+                        // wait reason this loop published.
+                        if !last_block_context.is_empty() {
+                            let _ = db.clear_gate_status(&current_name, &last_block_context);
+                            last_block_context.clear();
+                        }
+                        block_since = None;
                         delivery_state = State::Idle;
                         attempt = 0;
                         continue;
                     }
 
                     // Antigravity: wake through agy's API; no screen gate applies.
-                    if let Some(api) = agy_api {
+                    if agy_api.is_some() && agy_api_misses >= AGY_API_MAX_MISSES {
+                        log_warn(
+                            "native",
+                            "delivery.agy_api_unacknowledged",
+                            &format!(
+                                "{agy_api_misses} API wakes for {current_name} went unacknowledged; \
+                                 trying the screen path once"
+                            ),
+                        );
+                        agy_api_misses = 0;
+                    } else if let Some(api) = agy_api {
                         cursor_before = db.get_cursor(&current_name);
                         match try_agy_api_wake(db, api, &current_name) {
                             AgyWake::Sent => {
                                 attempt = 0;
+                                woke_via_api = true;
                                 log_info(
                                     "native",
                                     "delivery.agy_api_wake",
@@ -2139,14 +2185,34 @@ pub fn run_delivery_loop(
                                     );
                                 }
                                 attempt += 1;
+                                // Show why mail waits, as the screen gate does: a
+                                // turn parked on an approval prompt can hold for hours.
+                                let since = *block_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_secs(2) {
+                                    let approval = state.screen.read().is_ok_and(|s| s.approval);
+                                    let (context, detail) = if approval {
+                                        ("tui:approval", gate_block_detail("approval"))
+                                    } else {
+                                        (
+                                            "tui:agent-busy",
+                                            "mid-turn; delivers at its next model call",
+                                        )
+                                    };
+                                    if context != last_block_context
+                                        && let Ok(true) =
+                                            db.set_gate_status(&current_name, context, detail)
+                                    {
+                                        last_block_context = context.to_string();
+                                    }
+                                }
                                 liveness.refresh_if_due(db, &current_name, false);
                                 notify.wait(AGY_BUSY_POLL);
                                 continue;
                             }
                             AgyWake::Unavailable(why) => {
-                                // Expected until the first conversation exists
-                                // (no session bound yet). Use the screen path
-                                // for this pass; the next pass tries the API again.
+                                // Expected until the TUI streams its first
+                                // conversation. Use the screen path for this
+                                // pass; the next pass tries the API again.
                                 if attempt == 0 || attempt.is_multiple_of(20) {
                                     log_info(
                                         "native",
@@ -2231,6 +2297,7 @@ pub fn run_delivery_loop(
                                 ),
                             );
                             injected_text = text;
+                            woke_via_api = false;
                             submitting_leftover = false;
                             phase_started_at = Instant::now();
                             enter_attempt = 0;
@@ -2584,6 +2651,8 @@ pub fn run_delivery_loop(
                     // Check if cursor advanced (hook processed messages)
                     let current_cursor = db.get_cursor(&current_name);
                     if current_cursor > cursor_before {
+                        agy_api_misses = 0;
+                        woke_via_api = false;
                         // Success! Clear gate block status
                         if !last_block_context.is_empty() {
                             if let Err(e) = db.clear_gate_status(&current_name, &last_block_context)
@@ -2624,6 +2693,9 @@ pub fn run_delivery_loop(
 
                     if elapsed > VERIFY_TIMEOUT {
                         inject_attempt += 1;
+                        if std::mem::take(&mut woke_via_api) {
+                            agy_api_misses += 1;
+                        }
                         let has_pending = db.has_pending(&current_name);
                         let parsed_tool = Tool::from_str(&config.tool).ok();
                         let decision =
