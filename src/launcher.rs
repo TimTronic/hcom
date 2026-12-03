@@ -1948,13 +1948,19 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
     // prompt — the user accepts to continue or declines and it exits. When an
     // agent launches another agent via hcom, auto-approve the prompt for the
     // launch dir to smooth the process. Cursor's lever is a marker file (its
-    // `--trust` flag is print-only, inert in our PTY), so it's seeded here;
-    // gemini/codex use arg injection below.
+    // `--trust` flag is print-only, inert in our PTY), so it's seeded here, as
+    // are Copilot's, Qoder's and Antigravity's trusted-folder lists (agy has
+    // no skip flag); gemini/codex use arg injection below.
     if hcom_config.auto_trust_workspace && normalized.tool() == Tool::Cursor {
         cursor_preprocessing::ensure_cursor_workspace_trusted(&canonical_dir)?;
     }
     if hcom_config.auto_trust_workspace && normalized.tool() == Tool::Copilot {
         copilot_preprocessing::ensure_copilot_workspace_trusted(&canonical_dir)?;
+    }
+    if hcom_config.auto_trust_workspace && normalized.tool() == Tool::Antigravity {
+        crate::tools::antigravity_preprocessing::ensure_antigravity_workspace_trusted(
+            &canonical_dir,
+        )?;
     }
     if hcom_config.auto_trust_workspace && normalized.tool() == Tool::Qoder {
         qoder_preprocessing::ensure_qoder_workspace_trusted(

@@ -1,5 +1,6 @@
 //! Tool-specific launch preprocessing.
 
+pub(crate) mod antigravity_preprocessing;
 pub mod args_common;
 pub(crate) mod argument_overrides;
 pub mod codex_preprocessing;
